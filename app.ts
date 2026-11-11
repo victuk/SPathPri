@@ -3,15 +3,6 @@ import express from "express";
 import path from "path";
 import createError from "http-errors";
 import mongoose from "mongoose";
-import indexRouter from "./routes/index";;
-import profile from "./routes/v1/profile";
-import auth from "./routes/v1/auth";
-import assessment from "./routes/v1/assessment";
-import attendance from "./routes/v1/notecategory";
-import student from "./routes/v1/student";
-import note from "./routes/v1/note";
-import bodyParser from "body-parser";
-import cookieParser from "cookie-parser";
 import cors from "cors";
 import logger from "morgan";
 import v1Routes from "./routes/v1Routes";
@@ -66,7 +57,7 @@ app.use(useragent.express());
 
 app.use("/v1", v1Routes);
 app.use("/v2", v2Routes);
-app.use("/whatsapp-", whatsappWebhookRoute);
+app.use("/whatsapp", whatsappWebhookRoute);
 
 app.get("/", (_req, res) => {
   res.send("I'm healthy");
