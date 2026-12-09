@@ -13,26 +13,23 @@ export const createSchoolId = async (schoolName: string) => {
     }
 }
 
-export const createStudentId = async (schoolUid: string) => {
+export const createStudentId = async (schoolUid: string): Promise<string> => {
     const thisYear = (new Date().getFullYear()).toString().slice(2);
     const newStudentId = schoolUid + "/" + "stu" + thisYear + "/" + v4().split("-")[1];
     const studentIdExists = await studentsCollection.findOne({studentUid: newStudentId});
 
     if(studentIdExists) {
-        createStudentId(schoolUid);
-    } else {
-        return newStudentId;
+        return createStudentId(schoolUid);
     }
-
+    return newStudentId;
 }
 
-export const createStaffId = async (schoolUid: string) => {
+export const createStaffId = async (schoolUid: string): Promise<string> => {
     const thisYear = (new Date().getFullYear()).toString().slice(2);
     const newStaffId = schoolUid + "/" + "sta" + thisYear + "/" + v4().split("-")[1];
-    const studentIdExists = await staffsCollection.findOne({staffUid: newStaffId});
-    if(studentIdExists) {
-        createStaffId(schoolUid);
-    } else {
-        return newStaffId;
+    const staffIdExists = await staffsCollection.findOne({staffUid: newStaffId});
+    if(staffIdExists) {
+        return createStaffId(schoolUid);
     }
+    return newStaffId;
 }

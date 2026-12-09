@@ -7,7 +7,7 @@ import { sendEmail } from "../utils/emailUtilities";
 import { resultCollection } from "../models/resultModel";
 import { subjectCollection } from "../models/subjectCollection";
 import { schoolClassCollection } from "../models/classModel";
-import { schoolProfileCollection } from "../models/schoolProfile";
+import { schoolProfileCollection, type schoolProfileCollectionType } from "../models/schoolProfile";
 import { v4 } from "uuid";
 import { createStaffId, createStudentId } from "../utils/idCreatorUtils";
 import { remarkAndGrade } from "../utils/assessmentRemarkUtil";
@@ -23,6 +23,7 @@ import { redisClient } from "../utils/redisClientUtil";
 import { formerStudentCollection } from "../models/formerStudentModel";
 import { formerStaffCollection } from "../models/formerStaffModel";
 import { StudentsScratchCardCollection } from "../models/studentsScratchCard";
+import { isObjectIdOrHexString } from "mongoose";
 
 export const getStudents = async (
   req: CustomRequest,
@@ -281,6 +282,42 @@ interface ChangeStudentInterface {
   newClassId: string;
 }
 
+type StudentClassMove = Pick<schoolProfileCollectionType, "currentYear" | "currentTerm"> & {
+  schoolId: string;
+  classId: string;
+};
+
+const getStudentClassMove = async (
+  schoolId: string,
+  classId: string,
+  res: Response
+): Promise<StudentClassMove | undefined> => {
+  if (!(await schoolClassCollection.exists({ _id: classId, schoolId }))) {
+    res.status(404).send({ message: "Class not found in this school" });
+    return;
+  }
+
+  const school = await schoolProfileCollection.findById(schoolId);
+  if (!school) {
+    res.status(404).send({ message: "School details not found" });
+    return;
+  }
+  if (!school.currentYear || !school.currentTerm) {
+    res.status(422).send({ message: "Set the school's current year and term before moving students" });
+    return;
+  }
+
+  return { schoolId, classId, currentYear: school.currentYear, currentTerm: school.currentTerm };
+};
+
+const moveCurrentStudentResults = (
+  studentIds: string[],
+  { schoolId, classId, currentYear, currentTerm }: StudentClassMove
+) => resultCollection.updateMany(
+  { studentId: { $in: studentIds }, schoolId, year: currentYear, term: currentTerm },
+  { studentClass: classId }
+);
+
 export const changeStudentsClass = async (
   req: CustomRequest,
   res: Response,
@@ -288,39 +325,41 @@ export const changeStudentsClass = async (
 ) => {
   try {
     const { studentIds, newClassId }: ChangeStudentInterface = req.body;
-
-    if (studentIds.length == 0) {
-      res.status(400).send({
-        message: "No student choosen to be updated.",
-      });
+    const schoolId = req.userDetails?.schoolId;
+    if (!schoolId) {
+      res.status(403).send({ message: "No school selected" });
+      return;
+    }
+    if (!Array.isArray(studentIds) || studentIds.length === 0) {
+      res.status(400).send({ message: "No students chosen to be updated" });
+      return;
+    }
+    if (
+      typeof newClassId !== "string" || !isObjectIdOrHexString(newClassId.trim()) ||
+      !studentIds.every((id) => typeof id === "string" && isObjectIdOrHexString(id))
+    ) {
+      res.status(400).send({ message: "A valid class ID and student IDs are required" });
       return;
     }
 
-    const students = await studentsCollection.find({
-      _id: { $in: studentIds },
-    });
+    const ids = [...new Set(studentIds.map((id) => id.toLowerCase()))];
+    const students = await studentsCollection.find({ _id: { $in: ids }, schoolId });
+    if (students.length !== ids.length) {
+      res.status(404).send({ message: "One or more students were not found in this school" });
+      return;
+    }
 
-    const schoolDetails = await schoolProfileCollection.findById(
-      req.userDetails?.schoolId
-    );
+    const classId = newClassId.trim().toLowerCase();
+    const move = await getStudentClassMove(schoolId, classId, res);
+    if (!move) return;
 
-    await studentsCollection.updateMany({
-      _id: { $in: studentIds },
-    }, {
-      classId: newClassId
-    });
-
-    await resultCollection.updateMany(
-      {
-        _id: { $in: studentIds },
-        year: schoolDetails?.currentYear,
-        term: schoolDetails?.currentYear,
-        schoolId: req.userDetails?.schoolId,
-      },
-      {
-        studentClass: newClassId,
-      }
-    );
+    const movingIds = students
+      .filter((student) => student.classId?.toString() !== classId)
+      .map((student) => student._id.toString());
+    if (movingIds.length) {
+      await studentsCollection.updateMany({ _id: { $in: movingIds }, schoolId }, { classId });
+      await moveCurrentStudentResults(movingIds, move);
+    }
 
     res.send({
       result: `The following student's class${
@@ -1180,16 +1219,34 @@ export const getStudentByUID = async (
   }
 };
 
+const normalizeStudentName = (value: unknown) => {
+  const name = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+  return name ? name[0].toLocaleUpperCase() + name.slice(1) : "";
+};
+
+const exactStudentName = (name: string) => {
+  // Use a MongoDB pattern string so it receives the Unicode whitespace literally.
+  const space = "[\\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+  const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, `${space}+`);
+  return { $regex: pattern ? `^${space}*${pattern}${space}*$` : `^${space}*$`, $options: "i" };
+};
+
 export const createStudent = async (
   req: CustomRequest,
   res: Response,
   next: NextFunction
 ) => {
   try {
+    const schoolId = req.userDetails?.schoolId;
+    if (!schoolId) {
+      res.status(403).send({ message: "No school selected" });
+      return;
+    }
+
     const {
-      firstName,
-      otherNames,
-      surname,
+      firstName: inputFirstName,
+      otherNames: inputOtherNames,
+      surname: inputSurname,
       gender,
       lgaOfOrigin,
       stateOfOrigin,
@@ -1208,26 +1265,32 @@ export const createStudent = async (
       parentPhoneNumber,
     } = req.body;
 
-    console.log("req.body", req.body);
-
-    const duplicateStudent = await studentsCollection.findOne({
-      firstName: { $regex: new RegExp(firstName, "i") },
-      otherNames: { $regex: new RegExp(otherNames, "i") },
-      surname: { $regex: new RegExp(surname, "i") },
-      classId,
-      schoolId: req.userDetails?.schoolId
-    });
-
-    if(duplicateStudent) {
-      res.status(409).send({
-        message: "This student already exist!"
-      });
+    const firstName = normalizeStudentName(inputFirstName);
+    const otherNames = normalizeStudentName(inputOtherNames);
+    const surname = normalizeStudentName(inputSurname);
+    if (!firstName || !surname || (inputOtherNames != null && typeof inputOtherNames !== "string")) {
+      res.status(400).send({ message: "First name and surname are required; other names must be text when provided." });
+      return;
     }
 
-    
-    const schoolDetails = await schoolProfileCollection.findById(
-      req.userDetails?.schoolId
-    );
+    const duplicateStudent = await studentsCollection.findOne({
+      firstName: exactStudentName(firstName),
+      surname: exactStudentName(surname),
+      ...(otherNames
+        ? { otherNames: exactStudentName(otherNames) }
+        : { $or: [{ otherNames: null }, { otherNames: exactStudentName("") }] }),
+      classId: { $eq: classId ?? null },
+      schoolId,
+    });
+
+    if (duplicateStudent) {
+      res.status(409).send({
+        message: "This student already exist!",
+      });
+      return;
+    }
+
+    const schoolDetails = await schoolProfileCollection.findById(schoolId);
 
     let password: string;
 
@@ -1258,9 +1321,9 @@ export const createStudent = async (
     }
 
     const newStudent = await studentsCollection.create({
-      firstName: firstName[0].toLocaleUpperCase() + firstName.slice(1),
-      otherNames: otherNames[0].toLocaleUpperCase() + otherNames.slice(1),
-      surname: surname[0].toLocaleUpperCase() + surname.slice(1),
+      firstName,
+      otherNames,
+      surname,
       profilePic,
       studentUid: await createStudentId(schoolDetails!!.schoolUid),
       gender,
@@ -1276,7 +1339,7 @@ export const createStudent = async (
       admissionYear,
       admissionTerm,
       studentTrack,
-      schoolId: req.userDetails?.schoolId,
+      schoolId,
       parentName: parentName
         ? parentName
             .split(" ")
@@ -1323,6 +1386,15 @@ export const updateStudent = async (
 ) => {
   try {
     const { id } = req.params;
+    const schoolId = req.userDetails?.schoolId;
+    if (!schoolId) {
+      res.status(403).send({ message: "No school selected" });
+      return;
+    }
+    if (!isObjectIdOrHexString(id)) {
+      res.status(400).send({ message: "A valid student ID is required" });
+      return;
+    }
 
     const {
       firstName,
@@ -1343,10 +1415,37 @@ export const updateStudent = async (
       parentName,
       parentEmail,
       parentPhoneNumber,
+      classId,
     } = req.body;
 
-    const updateStudent = await studentsCollection.findByIdAndUpdate(
-      id,
+    const studentFilter = { _id: id, schoolId };
+    let move: StudentClassMove | undefined;
+    const requestedClassId = typeof classId === "string" ? classId.trim().toLowerCase() : classId;
+    if (requestedClassId != null && requestedClassId !== "") {
+      if (typeof requestedClassId !== "string" || !isObjectIdOrHexString(requestedClassId)) {
+        res.status(400).send({ message: "A valid class ID is required" });
+        return;
+      }
+
+      const student = await studentsCollection.findOne(studentFilter).select("classId");
+      if (!student) {
+        res.status(404).send({ message: "Student not found in this school" });
+        return;
+      }
+      // The edit form also sends classId on profile-only saves.
+      if (student.classId?.toString() !== requestedClassId) {
+        const role = req.userDetails?.role;
+        if (role !== "admin" && role !== "super-admin") {
+          res.status(403).send({ message: "Only admins and super-admins can change a student's class" });
+          return;
+        }
+        move = await getStudentClassMove(schoolId, requestedClassId, res);
+        if (!move) return;
+      }
+    }
+
+    const updatedStudent = await studentsCollection.findOneAndUpdate(
+      studentFilter,
       {
         firstName,
         otherNames,
@@ -1366,15 +1465,22 @@ export const updateStudent = async (
         parentName,
         parentEmail,
         parentPhoneNumber,
+        ...(move ? { classId: move.classId } : {}),
       },
       {
         new: true,
       }
     );
 
-    res.send({
-      result: updateStudent,
-    });
+    if (!updatedStudent) {
+      res.status(404).send({ message: "Student not found in this school" });
+      return;
+    }
+    if (move) {
+      await moveCurrentStudentResults([id], move);
+    }
+
+    res.send({ result: updatedStudent });
   } catch (error) {
     next(error);
   }
@@ -1719,10 +1825,13 @@ export const createStaff = async (
       return;
     }
 
+    const trimmedOtherNames = otherNames && otherNames.trim();
     const newStaff = await staffsCollection.create({
-      firstName: firstName[0].toLocaleUpperCase() + firstName.slice(1).trim(),
-      otherNames: otherNames[0].toLocaleUpperCase() + otherNames.slice(1).trim(),
-      surname: surname[0].toLocaleUpperCase() + surname.slice(1).trim(),
+      firstName: firstName[0]?.toLocaleUpperCase() + firstName?.slice(1).trim(),
+      otherNames: trimmedOtherNames
+        ? trimmedOtherNames[0].toLocaleUpperCase() + trimmedOtherNames.slice(1)
+        : undefined,
+      surname: surname[0]?.toLocaleUpperCase() + surname?.slice(1).trim(),
       email: email.toLocaleLowerCase().trim(),
       profilePic,
       staffUid: await createStaffId(schoolDetails!!.schoolUid),
@@ -1849,9 +1958,9 @@ export const updateStaff = async (
     }
 
     const updatedStaff = await staffsCollection.findByIdAndUpdate(id, {
-      firstName: firstName[0].toLocaleUpperCase() + firstName.slice(1).trim(),
-      otherNames: otherNames[0].toLocaleUpperCase() + otherNames.slice(1).trim(),
-      surname: surname[0].toLocaleUpperCase() + surname.slice(1).trim(),
+      firstName: firstName[0]?.toLocaleUpperCase() + firstName?.slice(1).trim(),
+      otherNames: otherNames[0].toLocaleUpperCase() + otherNames?.slice(1).trim(),
+      surname: surname[0].toLocaleUpperCase() + surname?.slice(1).trim(),
       email,
       gender,
       phoneNumber,

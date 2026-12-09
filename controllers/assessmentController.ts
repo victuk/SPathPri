@@ -9,7 +9,7 @@ import { affectiveAssessmentCollection } from '../models/affectiveAssessment';
 import Joi from 'joi';
 import { getSchoolId } from '../utils/schoolIdUtil';
 import { adminAffectiveAssessmentCollection } from '../models/adminAffectiveAssessment';
-import { Types } from 'mongoose';
+import { isObjectIdOrHexString } from 'mongoose';
 import { studentTeacherAffectiveAssessmentCollection } from '../models/studentTeacherAffectiveAssessment';
 import { classTeacherAffectiveAssessmentCollection } from '../models/classTeacherAffectiveAssessment';
 
@@ -599,15 +599,88 @@ export const deleteAdminAffectiveAssessmentListV2 = async (req: CustomRequest, r
     }
 }
 
+const teacherAffectiveObjectId = Joi.string().hex().length(24).required();
+const teacherAffectivePeriod = Joi.object({
+    term: Joi.string().valid("first-term", "second-term", "third-term").required(),
+    year: Joi.string().pattern(/\S/).required().messages({
+        "string.pattern.base": "Session must not be blank"
+    })
+}).required().prefs({ convert: false, stripUnknown: { objects: true } });
+
+const teacherAffectiveListBody = teacherAffectivePeriod.keys({
+    classTeacherClass: teacherAffectiveObjectId
+});
+const teacherAffectiveStudentBody = teacherAffectivePeriod.keys({
+    studentId: teacherAffectiveObjectId
+});
+const teacherAffectiveUpdateBody = teacherAffectiveStudentBody.keys({
+    studentClass: teacherAffectiveObjectId,
+    affectiveAssessments: Joi.array().items(Joi.object({
+        _id: teacherAffectiveObjectId,
+        title: Joi.string().required(),
+        type: Joi.string().required(),
+        typeSlug: Joi.string().required(),
+        score: Joi.string().valid("A", "B", "C", "D", "E").required()
+    })).required()
+});
+const teacherAffectiveResetBody = teacherAffectiveStudentBody.keys({
+    classId: teacherAffectiveObjectId
+});
+
+const getTeacherAffectiveAccess = async (req: CustomRequest, res: Response, classId: string) => {
+    const user = req.userDetails;
+    if (user && user.role !== "teacher") {
+        res.status(403).send({ message: "Only teachers can access these assessments" });
+        return;
+    }
+    if (
+        typeof user?.userId !== "string" || !isObjectIdOrHexString(user.userId) ||
+        typeof user.schoolId !== "string" || !isObjectIdOrHexString(user.schoolId)
+    ) {
+        res.status(401).send({ message: "Unauthorized or missing session information" });
+        return;
+    }
+
+    const { userId: classTeacherId, schoolId } = user;
+    const assignment = await staffsCollection.exists({
+        _id: classTeacherId,
+        role: "teacher",
+        schoolId,
+        classTeacherOf: classId
+    });
+    if (!assignment) {
+        res.status(403).send({ message: "Teacher is not assigned to this class" });
+        return;
+    }
+    return { classTeacherId, schoolId };
+};
+
+const hasCurrentAffectiveStudent = async (res: Response, studentId: string, classId: string, schoolId: string) => {
+    if (!await studentsCollection.exists({ _id: studentId, schoolId, classId })) {
+        res.status(404).send({ message: "Student not found in this class" });
+        return false;
+    }
+    return true;
+};
+
 export const getTeacherAffectiveAssessmentV2 = async (req: CustomRequest, res: Response, next: NextFunction) => {
     try {
-        const {classTeacherClass, term, year} = req.body;
+        const { error, value } = teacherAffectiveListBody.validate(req.body);
+        if (error) {
+            res.status(400).send({ message: error.message });
+            return;
+        }
+        const { classTeacherClass, term, year } = value;
+        const access = await getTeacherAffectiveAccess(req, res, classTeacherClass);
+        if (!access) return;
+        const { schoolId } = access;
 
-        const students = await studentsCollection.find({classId: classTeacherClass}).populate("classId");
-
-        const affectiveAssessmentFields = await adminAffectiveAssessmentCollection.find({schoolId: req.userDetails?.schoolId});
-
-        const teacherAffectiveAssessment = await classTeacherAffectiveAssessmentCollection.find({studentClass: classTeacherClass, term, year});
+        // The roster is current; only saved assessments are filtered by term and session.
+        const [students, affectiveAssessmentFields, teacherAffectiveAssessment] = await Promise.all([
+            studentsCollection.find({ schoolId, classId: classTeacherClass }).populate("classId"),
+            adminAffectiveAssessmentCollection.find({ schoolId }),
+            classTeacherAffectiveAssessmentCollection.find({ schoolId, studentClass: classTeacherClass, term, year })
+        ]);
 
         res.send({
             message: "List sent successfully",
@@ -623,32 +696,27 @@ export const getTeacherAffectiveAssessmentV2 = async (req: CustomRequest, res: R
 
 export const updateAffectiveAssessmentV2 = async (req: CustomRequest, res: Response, next: NextFunction) => {
     try {
-        
-        const {
-            studentId, studentClass, term, year, affectiveAssessments
-        } = req.body;
-
-        const exists = await classTeacherAffectiveAssessmentCollection.findOne({
-            studentId, studentClass, term, year, schoolId: req.userDetails?.schoolId
-        });
-
-        let val: any = null;
-
-        if(exists) {
-            val = await classTeacherAffectiveAssessmentCollection.findByIdAndUpdate(exists._id, {
-                classTeacherId: req.userDetails?.userId,
-                classTeacherAffectiveAssessments: affectiveAssessments
-            }, {new: true});
-        } else {
-            val = await classTeacherAffectiveAssessmentCollection.create({
-                studentId, studentClass, classTeacherId: req.userDetails?.userId, schoolId: req.userDetails?.schoolId, term,
-                year, classTeacherAffectiveAssessments: affectiveAssessments
-            });
+        const { error, value } = teacherAffectiveUpdateBody.validate(req.body);
+        if (error) {
+            res.status(400).send({ message: error.message });
+            return;
         }
+        const { studentId, studentClass, term, year, affectiveAssessments } = value;
+        const access = await getTeacherAffectiveAccess(req, res, studentClass);
+        if (!access) return;
+        const { schoolId, classTeacherId } = access;
+
+        if (!await hasCurrentAffectiveStudent(res, studentId, studentClass, schoolId)) return;
+
+        const result = await classTeacherAffectiveAssessmentCollection.findOneAndUpdate(
+            { studentId, studentClass, term, year, schoolId },
+            { $set: { classTeacherId, classTeacherAffectiveAssessments: affectiveAssessments } },
+            { returnDocument: "after", upsert: true, runValidators: true }
+        );
 
         res.send({
             message: "AffectiveAssessment updated",
-            result: val
+            result
         });
 
     } catch (error) {
@@ -658,19 +726,25 @@ export const updateAffectiveAssessmentV2 = async (req: CustomRequest, res: Respo
 
 export const deleteTeacherAffectivAssessmentV2 = async (req: CustomRequest, res: Response, next: NextFunction) => {
     try {
-
-        const {studentId, classId, term, year} = req.body;
-
-        const affectiveAssessment = await classTeacherAffectiveAssessmentCollection.findOne({studentId, studentClass: classId, term, year});
-
-        if(!affectiveAssessment) {
-            res.status(404).send({
-                message: "Affective assessment not found"
-            });
+        const { error, value } = teacherAffectiveResetBody.validate(req.body);
+        if (error) {
+            res.status(400).send({ message: error.message });
             return;
         }
+        const { studentId, classId, term, year } = value;
+        const access = await getTeacherAffectiveAccess(req, res, classId);
+        if (!access) return;
+        const { schoolId } = access;
 
-        const deletedAffectiveAssessment = await classTeacherAffectiveAssessmentCollection.findOneAndDelete({studentId, studentClass: classId, term, year});
+        if (!await hasCurrentAffectiveStudent(res, studentId, classId, schoolId)) return;
+
+        const deletedAffectiveAssessment = await classTeacherAffectiveAssessmentCollection.findOneAndDelete({
+            studentId, studentClass: classId, term, year, schoolId
+        });
+        if (!deletedAffectiveAssessment) {
+            res.status(404).send({ message: "Affective assessment not found" });
+            return;
+        }
 
         res.send({
             message: "Affective assessment deleted",
