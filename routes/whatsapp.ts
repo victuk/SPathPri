@@ -29,6 +29,7 @@ whatsappWebhookRoute.post("/whatsapp", async (req, res, next) => {
     
     res.status(200).send("Successful!");
   } catch (error: any) {
+    console.log(error);
     await sendMessage(sender, "An error occurred, please try again later.");
     next(error);
   }

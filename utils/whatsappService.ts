@@ -8,6 +8,7 @@ import { studentsCollection } from "../models/students";
 import { StudentsScratchCardCollection } from "../models/studentsScratchCard";
 import { whatsappSessionCollection } from "../models/whatsappService";
 import axios from "axios";
+import { isTimeDifferenceGreaterThan30Minutes } from "./authUtilities";
 
 export class WhatsappService {
   id: string;
