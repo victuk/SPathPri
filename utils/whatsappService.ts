@@ -30,7 +30,7 @@ export class WhatsappService {
 
     if (this.incomingMessage.toLocaleLowerCase() == "cancel") {
       await whatsappSessionCollection.deleteMany({ sessionId: this.id });
-      return "Session reset successful. You can start over again."
+      return "Session reset successful. You can start over again by sending 'start'."
     }
 
     if (!session) {
@@ -193,9 +193,32 @@ export class WhatsappService {
           scratchCardId: this.incomingMessage,
         });
 
+        if (!scratchCardDetails) {
+            return [
+              "Invalid scratch card number, kindly try again.\n\n",
+              "Kindly enter a valid scratch card number again or send 'cancel' to start again.",
+              "You can also reach out to the admin via whatsapp/phone call on 0806 502 7484."
+            ].join("\n");
+        }
+
         const studentDetails = await studentsCollection.findById(scratchCardDetails?.studentId!);
 
+        if (!studentDetails) {
+            return [
+              "No student found with this scratch card number.\n\n",
+              "Kindly try again or send 'cancel' to start again.",
+              "You can also reach out to the admin via whatsapp/phone call on 0806 502 7484."
+            ].join("\n");
+        }
+
         const schoolDetails = await schoolProfileCollection.findById(studentDetails?.schoolId!);
+
+        if (!schoolDetails) {
+            return [
+              "Invalid scratch card number, kindly try again.\n\n",
+              "Kindly enter a valid scratch card number again:"
+            ].join("\n");
+        }
 
         await whatsappSessionCollection.deleteMany({ sessionId: this.id });
 
